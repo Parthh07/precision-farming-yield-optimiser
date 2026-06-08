@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: precision-farming-yield-optimiser
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt && python main.py
+    startCommand: gunicorn app:app
+    envVars:
+      - key: PORT
+        value: 5000
