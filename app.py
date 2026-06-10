@@ -258,77 +258,83 @@ def upload_predict():
                 "error": f"Uploaded CSV is missing required column(s): {missing_cols}. Please verify headers."
             }), 400
 
-        predictions = []
-        productions = []
-        clusters = []
+        # ── Vectorized bulk prediction (fast) ──────────────────────
+        # Strip whitespace from categorical columns
+        df["Crop"] = df["Crop"].astype(str).str.strip()
+        df["Season"] = df["Season"].astype(str).str.strip()
+        df["State"] = df["State"].astype(str).str.strip()
 
-        # Run row-by-row prediction
-        for idx, row in df.iterrows():
-            crop = str(row["Crop"]).strip()
-            season = str(row["Season"]).strip()
-            state = str(row["State"]).strip()
-            area = float(row["Area"])
-            rainfall = float(row["Annual_Rainfall"])
-            fertilizer = float(row["Fertilizer"])
-            pesticide = float(row["Pesticide"])
+        # Build soil properties lookup vectors for every row
+        default_props = {
+            "N_mean": 50.0, "P_mean": 40.0, "K_mean": 30.0, "ph_mean": 6.5,
+            "temperature_mean": 24.0, "humidity_mean": 65.0, "NPK_Index": 40.0,
+            "Soil_Cluster": 0
+        }
+        soil_keys = ["N_mean", "P_mean", "K_mean", "ph_mean",
+                     "temperature_mean", "humidity_mean", "NPK_Index", "Soil_Cluster"]
+        soil_matrix = np.array([
+            [crop_lookup.get(crop, default_props)[k] for k in soil_keys]
+            for crop in df["Crop"].values
+        ])  # shape: (n_rows, 8)
 
-            # Soil Lookup
-            if crop in crop_lookup:
-                props = crop_lookup[crop]
-            else:
-                props = {
-                    "N_mean": 50.0, "P_mean": 40.0, "K_mean": 30.0, "ph_mean": 6.5,
-                    "temperature_mean": 24.0, "humidity_mean": 65.0, "NPK_Index": 40.0,
-                    "Soil_Cluster": 0
-                }
+        n_mean = soil_matrix[:, 0]
+        p_mean = soil_matrix[:, 1]
+        k_mean = soil_matrix[:, 2]
+        ph_mean = soil_matrix[:, 3]
+        temp_mean = soil_matrix[:, 4]
+        humid_mean = soil_matrix[:, 5]
+        npk_index = soil_matrix[:, 6]
+        soil_cluster = soil_matrix[:, 7].astype(int)
 
-            # Encode category fields. Gracefully handle unseen/unknown labels by returning default class code 0
-            try:
-                crop_encoded = int(encoders["Crop"].transform([crop])[0])
-            except ValueError:
-                crop_encoded = 0
-            try:
-                season_encoded = int(encoders["Season"].transform([season])[0])
-            except ValueError:
-                season_encoded = 0
-            try:
-                state_encoded = int(encoders["State"].transform([state])[0])
-            except ValueError:
-                state_encoded = 0
+        # Encode categorical columns in batch (gracefully handle unseen labels)
+        def safe_encode(encoder, values):
+            """Encode known labels, assign 0 to unknown ones."""
+            known = set(encoder.classes_)
+            result = np.zeros(len(values), dtype=int)
+            mask = np.array([v in known for v in values])
+            if mask.any():
+                result[mask] = encoder.transform(values[mask]).astype(int)
+            return result
 
-            log_area = np.log1p(area)
-            npk_index = props["NPK_Index"]
-            rainfall_fert_ratio = rainfall / (fertilizer + 1.0)
+        crop_encoded = safe_encode(encoders["Crop"], df["Crop"].values)
+        season_encoded = safe_encode(encoders["Season"], df["Season"].values)
+        state_encoded = safe_encode(encoders["State"], df["State"].values)
 
-            # Feature vector matches training columns order
-            feature_vector = np.array([[
-                props["Soil_Cluster"],
-                rainfall,
-                fertilizer,
-                pesticide,
-                props["N_mean"],
-                props["P_mean"],
-                props["K_mean"],
-                props["ph_mean"],
-                props["temperature_mean"],
-                props["humidity_mean"],
-                npk_index,
-                rainfall_fert_ratio,
-                log_area,
-                season_encoded,
-                crop_encoded,
-                state_encoded
-            ]])
+        # Build numeric columns
+        area = df["Area"].values.astype(float)
+        rainfall = df["Annual_Rainfall"].values.astype(float)
+        fertilizer = df["Fertilizer"].values.astype(float)
+        pesticide = df["Pesticide"].values.astype(float)
 
-            pred = rf_model.predict(feature_vector)[0]
-            prod = pred * area
+        log_area = np.log1p(area)
+        rainfall_fert_ratio = rainfall / (fertilizer + 1.0)
 
-            predictions.append(round(pred, 4))
-            productions.append(round(prod, 2))
-            clusters.append(props["Soil_Cluster"])
+        # Assemble full feature matrix — column order must match FEATURE_COLS
+        feature_matrix = np.column_stack([
+            soil_cluster,
+            rainfall,
+            fertilizer,
+            pesticide,
+            n_mean,
+            p_mean,
+            k_mean,
+            ph_mean,
+            temp_mean,
+            humid_mean,
+            npk_index,
+            rainfall_fert_ratio,
+            log_area,
+            season_encoded,
+            crop_encoded,
+            state_encoded
+        ])
+
+        # Single batch prediction — orders of magnitude faster than per-row
+        predictions = np.round(rf_model.predict(feature_matrix), 4)
+        productions = np.round(predictions * area, 2)
 
         # Append prediction columns
-        df["Soil_Cluster"] = clusters
+        df["Soil_Cluster"] = soil_cluster
         df["Predicted_Yield"] = predictions
         df["Estimated_Production"] = productions
 
