@@ -260,11 +260,12 @@ def upload_predict():
 
         # ── Vectorized bulk prediction (fast) ──────────────────────
         # Strip whitespace from categorical columns
-        df["Crop"] = df["Crop"].astype(str).str.strip()
-        df["Season"] = df["Season"].astype(str).str.strip()
-        df["State"] = df["State"].astype(str).str.strip()
+        for col in ("Crop", "Season", "State"):
+            df[col] = df[col].astype(str).str.strip()
 
-        # Build soil properties lookup vectors for every row
+        n_rows = len(df)
+
+        # Build soil properties via vectorized merge (no Python loop)
         default_props = {
             "N_mean": 50.0, "P_mean": 40.0, "K_mean": 30.0, "ph_mean": 6.5,
             "temperature_mean": 24.0, "humidity_mean": 65.0, "NPK_Index": 40.0,
@@ -272,33 +273,39 @@ def upload_predict():
         }
         soil_keys = ["N_mean", "P_mean", "K_mean", "ph_mean",
                      "temperature_mean", "humidity_mean", "NPK_Index", "Soil_Cluster"]
-        soil_matrix = np.array([
-            [crop_lookup.get(crop, default_props)[k] for k in soil_keys]
-            for crop in df["Crop"].values
-        ])  # shape: (n_rows, 8)
 
-        n_mean = soil_matrix[:, 0]
-        p_mean = soil_matrix[:, 1]
-        k_mean = soil_matrix[:, 2]
-        ph_mean = soil_matrix[:, 3]
-        temp_mean = soil_matrix[:, 4]
-        humid_mean = soil_matrix[:, 5]
-        npk_index = soil_matrix[:, 6]
-        soil_cluster = soil_matrix[:, 7].astype(int)
+        if crop_lookup:
+            # Build a lookup DataFrame once (very fast, keyed on crop name)
+            lookup_df = pd.DataFrame.from_dict(crop_lookup, orient="index", columns=soil_keys)
+            lookup_df.index.name = "Crop"
+            lookup_df.reset_index(inplace=True)
+            # Vectorized left-merge fills soil props for every row in one shot
+            df = df.merge(lookup_df, on="Crop", how="left", suffixes=("", "_lookup"))
+            for k in soil_keys:
+                df[k] = df[k].fillna(default_props[k])
+        else:
+            for k in soil_keys:
+                df[k] = default_props[k]
 
-        # Encode categorical columns in batch (gracefully handle unseen labels)
-        def safe_encode(encoder, values):
-            """Encode known labels, assign 0 to unknown ones."""
-            known = set(encoder.classes_)
-            result = np.zeros(len(values), dtype=int)
-            mask = np.array([v in known for v in values])
-            if mask.any():
-                result[mask] = encoder.transform(values[mask]).astype(int)
-            return result
+        # Extract soil vectors as contiguous numpy arrays
+        n_mean = df["N_mean"].values
+        p_mean = df["P_mean"].values
+        k_mean = df["K_mean"].values
+        ph_mean = df["ph_mean"].values
+        temp_mean = df["temperature_mean"].values
+        humid_mean = df["humidity_mean"].values
+        npk_index = df["NPK_Index"].values
+        soil_cluster = df["Soil_Cluster"].values.astype(int)
 
-        crop_encoded = safe_encode(encoders["Crop"], df["Crop"].values)
-        season_encoded = safe_encode(encoders["Season"], df["Season"].values)
-        state_encoded = safe_encode(encoders["State"], df["State"].values)
+        # Encode categorical columns — vectorized via dict mapping (no Python loop)
+        def fast_encode(encoder, values):
+            """Map labels to integers via dict lookup; unknown labels get 0."""
+            mapping = {label: idx for idx, label in enumerate(encoder.classes_)}
+            return np.array([mapping.get(v, 0) for v in values], dtype=int)
+
+        crop_encoded = fast_encode(encoders["Crop"], df["Crop"].values)
+        season_encoded = fast_encode(encoders["Season"], df["Season"].values)
+        state_encoded = fast_encode(encoders["State"], df["State"].values)
 
         # Build numeric columns
         area = df["Area"].values.astype(float)
@@ -333,10 +340,15 @@ def upload_predict():
         predictions = np.round(rf_model.predict(feature_matrix), 4)
         productions = np.round(predictions * area, 2)
 
-        # Append prediction columns
+        # Append prediction columns (overwrite any merge artifacts)
         df["Soil_Cluster"] = soil_cluster
         df["Predicted_Yield"] = predictions
         df["Estimated_Production"] = productions
+
+        # Drop any temporary merge columns
+        drop_cols = [c for c in df.columns if c.endswith("_lookup")]
+        if drop_cols:
+            df.drop(columns=drop_cols, inplace=True)
 
         # Save output CSV to outputs directory
         output_filename = "bulk_predictions_output.csv"
@@ -344,8 +356,12 @@ def upload_predict():
         os.makedirs("outputs", exist_ok=True)
         df.to_csv(output_path, index=False)
 
-        # Send back top 5 rows as a preview
-        preview_data = df.head(5).to_dict(orient="records")
+        # Send back top 5 rows as a preview (only key columns to minimize JSON payload)
+        preview_cols = [c for c in ["Crop", "Season", "State", "Area",
+                        "Annual_Rainfall", "Fertilizer", "Pesticide",
+                        "Soil_Cluster", "Predicted_Yield", "Estimated_Production"]
+                        if c in df.columns]
+        preview_data = df[preview_cols].head(5).to_dict(orient="records")
 
         return jsonify({
             "message": "Bulk prediction completed successfully!",
